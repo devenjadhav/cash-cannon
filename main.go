@@ -38,6 +38,9 @@ type Config struct {
 	HCBToken           string
 	HCBSourceOrg       string // slug or org_ id of the org that pays (Haven HQ)
 	ProgramName        string
+	CountriesTable     string
+	TagUSLabel         string // HCB tag applied to transfers to US events
+	TagIntlLabel       string // HCB tag applied to transfers to non-US events
 	BasicAuthUser      string
 	BasicAuthPass      string
 	Port               string
@@ -62,6 +65,9 @@ func loadConfig() {
 		HCBToken:           os.Getenv("HCB_API_TOKEN"),
 		HCBSourceOrg:       envOr("HCB_SOURCE_ORG", "ysws-haven"),
 		ProgramName:        envOr("PROGRAM_NAME", "Haven"),
+		CountriesTable:     envOr("AIRTABLE_COUNTRIES_TABLE", "tblhVfZNZxSPBoOO1"),
+		TagUSLabel:         envOr("HCB_TAG_US", "Disbursements - US"),
+		TagIntlLabel:       envOr("HCB_TAG_INTL", "Disbursements - International"),
 		BasicAuthUser:      os.Getenv("BASIC_AUTH_USERNAME"),
 		BasicAuthPass:      os.Getenv("BASIC_AUTH_PASSWORD"),
 		Port:               envOr("PORT", "8080"),
@@ -90,6 +96,10 @@ const (
 	fEvEntitled  = "fldWsB6l9bmBFYtVY" // Entitled Autogrant Amount (formula, currency)
 	fEvDisbursed = "fldQ2lZHCQ5EEcZvk" // Disbursed Autogrant Amount (rollup of processed autogrants)
 	fEvOwed      = "fldEWH9DlsmNkgP6Z" // Owed Amount = entitled - disbursed
+	fEvCountry   = "fldRyONDFtXsCo669" // Country (link to Countries)
+
+	// Countries table
+	fCoName = "fld6fOKAprR5umXIl" // Name
 
 	// Disbursements table
 	fDsID     = "fldRSkfLg8KsBlcnj" // ID (autonumber)
@@ -121,6 +131,7 @@ type Event struct {
 	Entitled  float64
 	Disbursed float64
 	Owed      float64
+	Country   string // country name, "" if unknown
 }
 
 type RunResult struct {
@@ -130,6 +141,7 @@ type RunResult struct {
 	Type     string  `json:"type"`
 	Status   string  `json:"status"`
 	Note     string  `json:"note"`
+	Tag      string  `json:"tag"`
 	RecordID string  `json:"disbursement_record"`
 }
 
@@ -230,6 +242,7 @@ type EventPreview struct {
 	RecordID  string  `json:"record_id"`
 	Name      string  `json:"name"`
 	HCBID     string  `json:"hcb_event_id"`
+	Country   string  `json:"country"`
 	Entitled  float64 `json:"entitled"`
 	Disbursed float64 `json:"disbursed"`
 	Amount    float64 `json:"amount"`
@@ -257,7 +270,7 @@ func buildPlan(events []Event, customAmount float64, custom bool) ([]EventPrevie
 			grantCents += toCents(amt)
 		}
 		previews = append(previews, EventPreview{
-			RecordID: ev.RecordID, Name: ev.Name, HCBID: ev.HCBID,
+			RecordID: ev.RecordID, Name: ev.Name, HCBID: ev.HCBID, Country: ev.Country,
 			Entitled: ev.Entitled, Disbursed: ev.Disbursed, Amount: amt, Direction: dir,
 		})
 	}
@@ -416,7 +429,7 @@ func processDisbursement(ev Event, amount float64, dtype string) RunResult {
 	res.RecordID = recID
 	log.Printf("  created disbursement #%d (%s)", seq, recID)
 
-	hcbResp, err := sendHCBTransfer(ev, seq, amount, dtype)
+	hcbResp, tr, err := sendHCBTransfer(ev, seq, amount, dtype)
 	if err != nil {
 		res.Status = statusFailed
 		res.Note = fmt.Sprintf("HCB transfer failed: %v", err)
@@ -436,6 +449,16 @@ func processDisbursement(ev Event, amount float64, dtype string) RunResult {
 	} else {
 		done = fmt.Sprintf("[%s] HCB transfer SUCCEEDED: sent $%.2f from %s to %s. HCB response: %s",
 			now(), amount, cfg.HCBSourceOrg, ev.HCBID, hcbResp)
+	}
+	// Tagging is best-effort: the money has moved, so a tag failure must never
+	// make the row look unpaid. It is recorded in the notes instead.
+	if label, terr := tagTransfer(ev, tr, amount); terr != nil {
+		res.Tag = "untagged"
+		done += fmt.Sprintf("\n[%s] HCB tag NOT applied (%s): %v. Tag it by hand.", now(), ev.Country, terr)
+		log.Printf("  tag failed: %v", terr)
+	} else {
+		res.Tag = label
+		done += fmt.Sprintf("\n[%s] HCB tag applied: %s (country: %s)", now(), label, ev.Country)
 	}
 	if err := updateDisbursement(recID, statusProcessed, createNote+"\n"+done); err != nil {
 		// Money moved but the row is still Pending: the rollup will not count it
@@ -532,6 +555,10 @@ func str(v interface{}) string {
 }
 
 func getAllEvents() ([]Event, error) {
+	countries, err := getCountryNames()
+	if err != nil {
+		return nil, fmt.Errorf("countries: %w", err)
+	}
 	var all []Event
 	offset := ""
 	for {
@@ -539,7 +566,7 @@ func getAllEvents() ([]Event, error) {
 		q.Set("filterByFormula", cfg.EventsFilter)
 		q.Set("returnFieldsByFieldId", "true")
 		q.Set("pageSize", "100")
-		for _, f := range []string{fEvName, fEvSlug, fEvStatus, fEvHCBID, fEvEntitled, fEvDisbursed, fEvOwed} {
+		for _, f := range []string{fEvName, fEvSlug, fEvStatus, fEvHCBID, fEvEntitled, fEvDisbursed, fEvOwed, fEvCountry} {
 			q.Add("fields[]", f)
 		}
 		if offset != "" {
@@ -566,10 +593,51 @@ func getAllEvents() ([]Event, error) {
 				Entitled:  num(r.Fields[fEvEntitled]),
 				Disbursed: num(r.Fields[fEvDisbursed]),
 				Owed:      num(r.Fields[fEvOwed]),
+				Country:   countries[firstLink(r.Fields[fEvCountry])],
 			})
 		}
 		if page.Offset == "" {
 			return all, nil
+		}
+		offset = page.Offset
+	}
+}
+
+func firstLink(v interface{}) string {
+	if arr, ok := v.([]interface{}); ok && len(arr) > 0 {
+		return str(arr[0])
+	}
+	return ""
+}
+
+// getCountryNames returns Airtable record id -> country name for the Countries table.
+func getCountryNames() (map[string]string, error) {
+	out := map[string]string{}
+	offset := ""
+	for {
+		q := url.Values{}
+		q.Set("returnFieldsByFieldId", "true")
+		q.Set("pageSize", "100")
+		q.Add("fields[]", fCoName)
+		if offset != "" {
+			q.Set("offset", offset)
+		}
+		data, err := airtableDo("GET", airtableURL(cfg.CountriesTable)+"?"+q.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Records []airtableRecord `json:"records"`
+			Offset  string           `json:"offset"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, err
+		}
+		for _, r := range page.Records {
+			out[r.ID] = str(r.Fields[fCoName])
+		}
+		if page.Offset == "" {
+			return out, nil
 		}
 		offset = page.Offset
 	}
@@ -663,7 +731,15 @@ type hcbTransferRequest struct {
 // sendHCBTransfer moves money. Positive amounts go source -> event; negative
 // amounts are pulled event -> source (the token must be able to transfer out
 // of the event org for that to succeed).
-func sendHCBTransfer(ev Event, seq int, amount float64, dtype string) (string, error) {
+// hcbTransfer is the subset of the HCB disbursement response we use.
+type hcbTransfer struct {
+	ID                    string `json:"id"`
+	TransactionID         string `json:"transaction_id"`          // outgoing side (source org)
+	IncomingTransactionID string `json:"incoming_transaction_id"` // destination side
+}
+
+func sendHCBTransfer(ev Event, seq int, amount float64, dtype string) (string, hcbTransfer, error) {
+	var tr hcbTransfer
 	var from string
 	var body hcbTransferRequest
 	switch {
@@ -681,15 +757,109 @@ func sendHCBTransfer(ev Event, seq int, amount float64, dtype string) (string, e
 			Name: fmt.Sprintf("%s signup grant #%d", cfg.ProgramName, seq), AmountCents: toCents(amount)}
 	}
 	if body.AmountCents <= 0 {
-		return "", fmt.Errorf("refusing zero-cent transfer")
+		return "", tr, fmt.Errorf("refusing zero-cent transfer")
 	}
 	code, data, err := hcbDo("POST", "/organizations/"+from+"/transfers", body)
 	if err != nil {
-		return "", err
+		return "", tr, err
 	}
 	if code < 200 || code >= 300 {
-		return "", fmt.Errorf("HCB API error (status %d): %s", code, truncate(string(data), 500))
+		return "", tr, fmt.Errorf("HCB API error (status %d): %s", code, truncate(string(data), 500))
 	}
 	log.Printf("  HCB transfer ok (%d): %s", code, truncate(string(data), 300))
-	return truncate(string(data), 1500), nil
+	_ = json.Unmarshal(data, &tr)
+	return truncate(string(data), 1500), tr, nil
+}
+
+// ---------------------------------------------------------------------------
+// HCB tags: every transfer is tagged on the source org's ledger by the
+// destination event's country (US vs International) so spend can be split.
+// ---------------------------------------------------------------------------
+
+var (
+	tagMu    sync.Mutex
+	tagCache map[string]string // label -> tag id, loaded once per process
+)
+
+func hcbTagIDs() (map[string]string, error) {
+	tagMu.Lock()
+	defer tagMu.Unlock()
+	if tagCache != nil {
+		return tagCache, nil
+	}
+	code, data, err := hcbDo("GET", "/tags?organization_id="+url.QueryEscape(cfg.HCBSourceOrg), nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, fmt.Errorf("HCB %d: %s", code, truncate(string(data), 200))
+	}
+	var tags []struct {
+		ID    string `json:"id"`
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal(data, &tags); err != nil {
+		return nil, err
+	}
+	m := map[string]string{}
+	for _, t := range tags {
+		m[t.Label] = t.ID
+	}
+	for _, want := range []string{cfg.TagUSLabel, cfg.TagIntlLabel} {
+		if m[want] == "" {
+			return nil, fmt.Errorf("tag %q does not exist in HCB org %s", want, cfg.HCBSourceOrg)
+		}
+	}
+	tagCache = m
+	return m, nil
+}
+
+// tagTransfer applies the country tag to the source-org side of a transfer.
+// For grants that is transaction_id; for withdrawals (created on the event
+// org) the source org sees incoming_transaction_id. Existing tags are kept.
+func tagTransfer(ev Event, tr hcbTransfer, amount float64) (string, error) {
+	if ev.Country == "" {
+		return "", fmt.Errorf("event %s has no country in Airtable", ev.Name)
+	}
+	txn := tr.TransactionID
+	if amount < 0 {
+		txn = tr.IncomingTransactionID
+	}
+	if txn == "" {
+		return "", fmt.Errorf("HCB response had no transaction id")
+	}
+	tags, err := hcbTagIDs()
+	if err != nil {
+		return "", err
+	}
+	label := cfg.TagIntlLabel
+	if ev.Country == "United States" {
+		label = cfg.TagUSLabel
+	}
+	want := tags[label]
+
+	// keep whatever tags are already on the transaction
+	var ids []string
+	if code, data, err := hcbDo("GET", "/organizations/"+cfg.HCBSourceOrg+"/transactions/"+txn, nil); err == nil && code == 200 {
+		var cur struct {
+			Tags []struct {
+				ID string `json:"id"`
+			} `json:"tags"`
+		}
+		_ = json.Unmarshal(data, &cur)
+		for _, t := range cur.Tags {
+			if t.ID != tags[cfg.TagUSLabel] && t.ID != tags[cfg.TagIntlLabel] {
+				ids = append(ids, t.ID)
+			}
+		}
+	}
+	ids = append(ids, want)
+	code, data, err := hcbDo("PATCH", "/organizations/"+cfg.HCBSourceOrg+"/transactions/"+txn, map[string]interface{}{"tag_ids": ids})
+	if err != nil {
+		return "", err
+	}
+	if code != 200 {
+		return "", fmt.Errorf("HCB %d: %s", code, truncate(string(data), 200))
+	}
+	return label, nil
 }

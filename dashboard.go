@@ -99,10 +99,10 @@ const dashboardHTML = `<!DOCTYPE html>
             <p class="muted">Last run: {{.LastRun}} (stats reset when the app restarts; the Airtable table is the source of truth)</p>
             {{if .Stats.Results}}
             <details><summary>Show {{len .Stats.Results}} results from the last run</summary>
-            <table class="event-table" style="margin-top:10px"><thead><tr><th>Event</th><th>HCB org</th><th>Amount</th><th>Type</th><th>Status</th><th>Note</th></tr></thead><tbody>
+            <table class="event-table" style="margin-top:10px"><thead><tr><th>Event</th><th>HCB org</th><th>Amount</th><th>Type</th><th>Status</th><th>Tag</th><th>Note</th></tr></thead><tbody>
             {{range .Stats.Results}}<tr><td>{{.Event}}</td><td><code>{{.HCBID}}</code></td><td class="num">${{printf "%.2f" .Amount}}</td><td>{{.Type}}</td>
                 <td>{{if eq .Status "Processed"}}<span class="badge badge-ok">Processed</span>{{else}}<span class="badge badge-fail">{{.Status}}</span>{{end}}</td>
-                <td class="note-cell">{{.Note}}</td></tr>{{end}}
+                <td>{{.Tag}}</td><td class="note-cell">{{.Note}}</td></tr>{{end}}
             </tbody></table></details>
             {{end}}
         </div>
@@ -198,11 +198,11 @@ const dashboardHTML = `<!DOCTYPE html>
         if (data.source_balance != null) html += '<div class="item ' + (data.sufficient_funds ? 'ok' : 'warn') + '"><div class="num">' + money(data.source_balance) + '</div><div class="lbl">HCB balance</div></div>';
         html += '</div>';
 
-        html += '<table class="event-table"><thead><tr><th>Event</th><th>HCB org</th><th style="text-align:right">Entitled</th><th style="text-align:right">Disbursed</th><th style="text-align:right">Amount</th><th>Type</th></tr></thead><tbody>';
+        html += '<table class="event-table"><thead><tr><th>Event</th><th>Country</th><th>HCB org</th><th style="text-align:right">Entitled</th><th style="text-align:right">Disbursed</th><th style="text-align:right">Amount</th><th>Type</th></tr></thead><tbody>';
         data.events.forEach(e => {
             const amtClass = e.amount >= 0 ? 'amount-positive' : 'amount-negative';
             const badge = e.direction === 'grant' ? '<span class="badge badge-grant">Grant</span>' : '<span class="badge badge-withdrawal">Withdrawal</span>';
-            html += '<tr><td>' + esc(e.name) + '</td><td><code>' + esc(e.hcb_event_id) + '</code></td><td class="num">' + money(e.entitled) + '</td><td class="num">' + money(e.disbursed) + '</td><td class="num ' + amtClass + '">' + (e.amount < 0 ? '-' : '') + money(e.amount) + '</td><td>' + badge + '</td></tr>';
+            html += '<tr><td>' + esc(e.name) + '</td><td>' + (e.country ? esc(e.country) : '<span class="badge badge-withdrawal">no country</span>') + '</td><td><code>' + esc(e.hcb_event_id) + '</code></td><td class="num">' + money(e.entitled) + '</td><td class="num">' + money(e.disbursed) + '</td><td class="num ' + amtClass + '">' + (e.amount < 0 ? '-' : '') + money(e.amount) + '</td><td>' + badge + '</td></tr>';
         });
         html += '</tbody></table>';
 
